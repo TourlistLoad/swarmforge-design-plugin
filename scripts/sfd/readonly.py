@@ -10,10 +10,11 @@ file, and every path stays inside the roots. A `cd` must land in a directory tha
 unclear (a heredoc, a command substitution, `~`, an unknown variable, a `.env` file) is left to Claude
 Code's own permission check.
 
-Pack commands (tools/README.md): a program under `<pack>/tools/`, `python3 <pack>/tools/…`, `python3 -m
-pytest|coverage|ruff|crapper|dryer`, `ruff check` and `ruff format --check`, `bb --config <pack>/tools/…`,
-the configured `acceptance_command`, read-only `git`, and `rm -f` of scratch under the artifacts root (the
-protocol deletes a stale artifact before it regenerates it).
+Pack commands (tools/README.md): `python3 <pack>/tools/sf.py …` (or any program or script under
+`<pack>/tools/`) when it only reads or writes scratch, and the changing ones the role owns (packtools.py);
+`python3 -m pytest|coverage|ruff|metrics.*|aps.*`, `ruff check` and `ruff format --check` (and `ruff format`
+for the roles that own code, whose targets the guard has judged), the configured `acceptance_command`,
+read-only `git`, and `rm -f` of scratch under `<PACK>/tmp` or an artifacts root.
 """
 
 from __future__ import annotations
@@ -77,7 +78,7 @@ UNCLEAR = ("<<", "`", "$(", "<(", ">(")
 CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".hypothesis"})
 EXPORTED = ("PACK", "PROJECT", "PACK_PROJECT", "ARTIFACTS")  # read from the session's environment
 SHELL_VARIABLES = {"PIPESTATUS": "0"}  # `${PIPESTATUS[0]}`: an exit code, never a path
-PACK_MODULES = frozenset({"pytest", "ruff", "crapper", "dryer", "coverage"})
+PACK_MODULES = frozenset({"pytest", "ruff", "crapper", "dryer", "coverage", "metrics", "aps", "hypothesis"})
 APS_TASKS = frozenset({"gherkin-parser", "gherkin-ir-dry-checker", "test"})  # never `gherkin-mutator`
 READ_ONLY_GIT = frozenset({"status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "grep"})
 GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})

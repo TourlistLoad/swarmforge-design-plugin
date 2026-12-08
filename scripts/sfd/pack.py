@@ -1,10 +1,11 @@
 """Find the design-boosted pack and resolve its config, the one place its paths live.
 
-A pack is a folder with `constitution.md` and `protocol/orchestrator.md`. Its config follows the pack's own
-rule (`tools/shared/packconfig.py`): `SWARM_CONFIG`, then `config/pack.local.json`, then the tracked legacy
-`config/pack.json`; a value may carry the `<PACK>` token. One pack serves several projects (`projects`
-map, `PACK_PROJECT` selects one, else `default_project`); a 0.1 config with no `projects` map is one
-project. Every path follows `tools/README.md`: `project_root` resolves against the pack, every other path
+A pack is a folder with `constitution.md` and `protocol/planner-lead.md` (0.3 and later). Its config follows
+the pack's own rule (`tools/shared/packconfig.py`): `SWARM_CONFIG`, then `config/pack.local.json`, then the
+tracked legacy `config/pack.json`; a value may carry the `<PACK>` token, and a project's own
+`.swarmforge.json` layers beneath the local entry (local wins). One pack serves several projects: the
+selection is `PACK_PROJECT`, else the project whose tree holds the folder Claude Code runs in, else
+`default_project`, scored exactly as the pack scores it. Every path follows `tools/README.md`: `project_root` resolves against the pack, every other path
 against that project. Claude Code may run in the folder that holds the pack, in the pack, or in a project
 with the pack beside it. Where no pack is found, every hook stays silent.
 """
@@ -25,8 +26,18 @@ META_NAMES = (".claude", "CLAUDE.md", "CLAUDE.local.md")
 CONFIG_NAMES = ("pack.local.json", "pack.json")
 
 
+LEAD_CARD = "protocol/planner-lead.md"
+PROJECT_CONFIG_NAME = ".swarmforge.json"
+TOP_LAYER_KEYS = ("thresholds", "toolchains", "concurrency")
+
+
 def is_pack(path: Path) -> bool:
-    return all((path / name).is_file() for name in ("constitution.md", "protocol/orchestrator.md"))
+    return (path / "constitution.md").is_file() and (path / LEAD_CARD).is_file()
+
+
+def is_old_pack(path: Path) -> bool:
+    """A 0.1/0.2 pack (seven roles, no planner-lead): plugin 1.x serves it, not this one."""
+    return (path / "constitution.md").is_file() and (path / "protocol/orchestrator.md").is_file() and not is_pack(path)
 
 
 def find_pack(where: Path, environ) -> Path | None:
@@ -39,6 +50,19 @@ def find_pack(where: Path, environ) -> Path | None:
     return None
 
 
+def missing_note(where: Path, environ) -> str:
+    """Why no pack loads at `where`: none at all, or an older pack this plugin does not serve."""
+    chosen = environ.get(PACK_ENV)
+    candidates = [Path(chosen).expanduser()] if chosen else _candidates(Path(where))
+    old = next((candidate for candidate in candidates if is_old_pack(candidate)), None)
+    if old is not None:
+        return (
+            f"{old} is a 0.1/0.2 design pack (no {LEAD_CARD}); plugin 2.x serves 0.3 and later. Update the "
+            "pack (`python3 tools/update.py check`, then apply) or keep plugin 1.2"
+        )
+    return f"no design pack at {where} (expected {where}/{PACK_DIR_NAME} with {LEAD_CARD})"
+
+
 def config_path(root: Path, environ) -> Path | None:
     """The config this run uses, in the pack's own precedence order."""
     requested = str(environ.get(CONFIG_ENV) or "").strip()
@@ -48,7 +72,9 @@ def config_path(root: Path, environ) -> Path | None:
 
 
 def _candidates(where: Path) -> list:
-    return [where / PACK_DIR_NAME, where, *_children(where), where.parent / PACK_DIR_NAME]
+    """Here, a child, then `swarm-forge-lite` beside each of the next few ancestors (a folder deep in a project)."""
+    ancestors = [where.parent, *list(where.parent.parents)[:3]]
+    return [where / PACK_DIR_NAME, where, *_children(where), *(folder / PACK_DIR_NAME for folder in ancestors)]
 
 
 def _children(where: Path) -> list:
@@ -76,6 +102,7 @@ class Project:
     artifacts: Path | None = None
     docs: Path | None = None
     design: Path | None = None  # `<PROJECT>/<design_root>`; None: the legacy `<PACK>/architecture/<name>/`
+    class_root: Path | None = None
     acceptance: str = ""
     problem: str = ""
 
@@ -100,6 +127,7 @@ class Project:
             artifacts=under(entry.get("artifacts_root") or "tmp"),
             docs=under(entry.get("docs_root") or "docs"),
             design=under(entry.get("design_root")),
+            class_root=under(entry.get("class_root")),
             acceptance=str(entry.get("acceptance_command") or ""),
             problem=problem,
         )
@@ -141,7 +169,7 @@ class Pack:
                 environ=environ,
             )
         try:
-            data = _expand(json.loads(config.read_text(encoding="utf-8")), root)
+            data = _layered(_expand(json.loads(config.read_text(encoding="utf-8")), root), root)
         except (OSError, ValueError) as error:
             return cls(where, root, config, problem=f"{config.name} does not parse: {error}", environ=environ)
         return cls.from_config(where, root, data, config, environ)
@@ -171,9 +199,33 @@ class Pack:
 
     @property
     def selected(self) -> Project | None:
-        """The project `PACK_PROJECT` names, else `default_project`; None when neither resolves."""
-        wanted = str(self.environ.get(self.selector) or "").strip() or self.default
-        return next((project for project in self.projects if project.name == wanted), None)
+        """`PACK_PROJECT`, else the project this folder is in, else `default_project` (the pack's own order)."""
+        if self.chosen:
+            return self.pinned
+        return self.project_at(self.where) or next((p for p in self.projects if p.name == self.default), None)
+
+    @property
+    def chosen(self) -> str:
+        """What `PACK_PROJECT` names in this session's environment ("" when unset)."""
+        return str(self.environ.get(self.selector) or "").strip()
+
+    @property
+    def pinned(self) -> Project | None:
+        """The project this session is pinned to by `PACK_PROJECT`, or None (unset, or not configured)."""
+        return (
+            next((project for project in self.projects if project.name == self.chosen), None) if self.chosen else None
+        )
+
+    def project_at(self, where: Path) -> Project | None:
+        """The project the folder `where` is in, scored as `packconfig._match_cwd` scores it: the deepest
+        project tree that holds it wins (its root, a `<root>/<name>` folder, then its configured roots);
+        None on a tie or when no project holds it."""
+        scored = [(score, project) for project in self.projects if (score := _cwd_score(where, project))]
+        if not scored:
+            return None
+        top = max(score for score, _ in scored)
+        winners = [project for score, project in scored if score == top]
+        return winners[0] if len(winners) == 1 else None
 
     @property
     def project(self) -> Path:
@@ -211,6 +263,21 @@ class Pack:
         return self.scratch / "claude-reports"
 
     @property
+    def boards(self) -> Path:
+        """`<PACK>/local/boards`: the Swarm Boards (hot, gitignored working state)."""
+        return self.root / "local" / "boards"
+
+    @property
+    def workbenches(self) -> Path:
+        """`<PACK>/tmp/wb`: one `$SWARM_WB` sandbox per task."""
+        return self.scratch / "wb"
+
+    @property
+    def dispatches(self) -> Path:
+        """Where the plugin remembers which subagent works which board task."""
+        return self.scratch / "claude-dispatch"
+
+    @property
     def workspace_roots(self) -> tuple:
         """Where a session may read and run commands: here, the pack, and every project."""
         return tuple(dict.fromkeys((self.where, self.root, *(project.project for project in self.projects))))
@@ -226,6 +293,60 @@ class Pack:
             return str(Path(path).relative_to(self.where)) or "."
         except ValueError:
             return str(path)
+
+
+def _cwd_score(where: Path, project: Project) -> tuple | None:
+    root = project.project
+    candidates = [(root, 0)] + ([(root / project.name, 1)] if (root / project.name).is_dir() else [])
+    trees = (
+        project.class_root,
+        project.unit,
+        project.lint,
+        project.docs,
+        project.design,
+        project.features,
+        *project.sources,
+        *project.tests,
+    )
+    candidates += [(tree, 2) for tree in trees if tree is not None and tree != root]
+    scores = [(len(tree.parts), tier) for tree, tier in candidates if is_under(where, tree)]
+    return max(scores) if scores else None
+
+
+def _layered(data: dict, root: Path) -> dict:
+    """A project's own `.swarmforge.json` beneath its local entry (local wins), as packconfig layers it."""
+    projects = data.get("projects")
+    if not isinstance(projects, dict):
+        return data
+    for name, entry in list(projects.items()):
+        if not isinstance(entry, dict) or "project_root" not in entry:
+            continue
+        own = _resolve(root, str(entry["project_root"])) / PROJECT_CONFIG_NAME
+        try:
+            base = _expand(json.loads(own.read_text(encoding="utf-8")), root) if own.is_file() else None
+        except (OSError, ValueError):
+            base = None
+        if not isinstance(base, dict):
+            continue
+        if isinstance(base.get("projects"), dict):
+            base = base["projects"].get(name) if isinstance(base["projects"].get(name), dict) else {}
+        else:
+            base = {
+                key: value
+                for key, value in base.items()
+                if key not in (*TOP_LAYER_KEYS, "selector_env", "default_project")
+            }
+        projects[name] = _deep_merge(base, entry)
+    return data
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for key, value in override.items():
+        merged[key] = (
+            _deep_merge(merged[key], value) if isinstance(merged.get(key), dict) and isinstance(value, dict) else value
+        )
+    return merged
 
 
 def _expand(value, root: Path):

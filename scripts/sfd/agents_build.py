@@ -1,8 +1,10 @@
 """`sfd sync-agents`: build the plugin's agents from the pack's own `protocol/<role>.md`.
 
-The pack defines its roles in `protocol/*.md` and nowhere else ("Do not look for agent definitions in
-`.opencode/`"). Each agent is: Claude Code frontmatter, a short Claude Code mapping, the constitution and
-its three articles verbatim, and the role file verbatim, so a brief's read steps 1-3 cost nothing. It
+The pack defines its roles in `protocol/*.md` (0.3+: planner-lead, consultant, coder, test-reviewer,
+refactorer, architect; the deprecated orchestrator/designer/specifier redirects get no agent). Each agent
+is: Claude Code frontmatter, a short Claude Code mapping, the constitution and its three articles verbatim,
+the role card verbatim, and the tool guides (the leads also the research playbook), so a role's warm-up
+reads cost nothing. It
 writes into the plugin's folder only. Run it after a pack update, then `/reload-plugins`.
 """
 
@@ -14,36 +16,55 @@ import re
 from pathlib import Path
 
 from .context import MAPPING
-from .pack import PLUGIN_ROOT, Pack, find_pack
+from .pack import PLUGIN_ROOT, Pack, find_pack, missing_note
 from .roles import ROLES
 
 # The operator's choice: every role on Haiku 5.5 at medium effort. Override one role with --model.
 DEFAULT_MODEL = "haiku:medium"
 DESCRIPTIONS = {
-    "orchestrator": "Decides the chain, dispatches the design pack's roles one at a time, and is the only one who "
-    "talks to the operator. Run it as the main conversation with `claude --agent swarmforge-design:orchestrator`.",
-    "designer": "Owns intent, behavior, class design and the design views: the subsystem spec, the runtime model, "
-    "the class overlay and policy, and its project's specs and subsystems in the pack config.",
-    "specifier": "Turns the designer's note into one .feature and runs the Gherkin parser and dry-checker.",
-    "coder": "Builds the acceptance pipeline and implements the behavior test-first, with unit tests.",
-    "test-reviewer": "Gives the independent verdict on the coder's tests: accept or reject, findings only.",
-    "refactorer": "Improves coverage, property tests, duplication and CRAP without changing behavior.",
-    "architect": "Checks boundaries and dependency direction, then runs the terminal gate in full.",
+    "planner-lead": "Plans the goal on the Swarm Board, owns specs, design views and .feature files, dispatches the "
+    "workers wave by wave, and is the only one who talks to the operator. Run it as the main conversation with "
+    "`claude --agent swarmforge-design:planner-lead`.",
+    "consultant": "Optional Frontier Consultant: drafts PLAN.md and tasks/*.json on a fresh Swarm Board, read-only on "
+    "code. The operator opens it in its own session with `claude --agent swarmforge-design:consultant`.",
+    "coder": "Implements one board task test-first (red, then green) with unit and acceptance tests, inside its "
+    "write_scope and test_scope.",
+    "test-reviewer": "Gives the independent verdict on the coder's tests for one board task: accept or reject, "
+    "recorded with sf board receipt, findings only.",
+    "refactorer": "Improves coverage, property tests, duplication and CRAP for one board task without changing "
+    "behavior.",
+    "architect": "Checks Uncle Bob boundaries for one board task, then runs the terminal gate in full.",
 }
 COLORS = {
-    "orchestrator": "purple",
-    "designer": "pink",
-    "specifier": "yellow",
+    "planner-lead": "purple",
+    "consultant": "pink",
     "coder": "orange",
     "test-reviewer": "red",
     "refactorer": "cyan",
     "architect": "blue",
 }
-TAIL = " A swarmforge-design role: the orchestrator dispatches it; never use it for other work."
+MAIN = ("planner-lead", "consultant")  # run as the main conversation; they read CLAUDE.md
+TAIL = " A swarmforge-design worker: the planner-lead dispatches it with an sf brief; never use it for other work."
 WORKER_TOOLS = ("Bash", "Read", "Edit", "Write", "Glob", "Grep")
-ORCHESTRATOR_TOOLS = ("Agent", "SendMessage", "AskUserQuestion", "Bash", "Read", "Glob", "Grep")
+LEAD_TOOLS = {
+    "planner-lead": (
+        "Agent",
+        "SendMessage",
+        "AskUserQuestion",
+        "Bash",
+        "Read",
+        "Write",
+        "Edit",
+        "Glob",
+        "Grep",
+        "WebSearch",
+        "WebFetch",
+    ),
+    "consultant": ("AskUserQuestion", "Bash", "Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch"),
+}
 ARTICLE_LINE = re.compile(r"`(constitution/articles/[^`]+\.md)`")
-REFERENCES = ("tools/README.md", "tools/design/README.md")  # every brief's read steps 6-7: every role reads them
+REFERENCES = ("tools/README.md", "tools/design/README.md")  # the command surface every role works with
+LEAD_REFERENCES = ("protocol/research.md",)  # the leads run the research-first loop
 DIGEST = re.compile(r"<!-- pack digest: ([0-9a-f]{12}) -->")
 
 
@@ -64,7 +85,7 @@ def articles(root: Path) -> list:
 
 
 def tools_for(role: str, skills: bool) -> str:
-    tools = ORCHESTRATOR_TOOLS if role == "orchestrator" else WORKER_TOOLS
+    tools = LEAD_TOOLS.get(role, WORKER_TOOLS)
     return ", ".join(tools + (("Skill",) if skills else ()))
 
 
@@ -72,18 +93,18 @@ def render(role: str, root: Path, overrides: dict, skills: bool = False) -> str:
     model, effort = model_and_effort(role, overrides)
     front = [
         f"name: {role}",
-        f'description: "{(DESCRIPTIONS[role] + ("" if role == "orchestrator" else TAIL))}"',
+        f'description: "{(DESCRIPTIONS[role] + ("" if role in MAIN else TAIL))}"',
         f"model: {model}",
     ]
     front += [f"effort: {effort}"] if effort else []
     front += [f"color: {COLORS[role]}", f"tools: {tools_for(role, skills)}"]
-    front += ["omitClaudeMd: true"] if role != "orchestrator" else []
+    front += ["omitClaudeMd: true"] if role not in MAIN else []
     constitution = [(root / "constitution.md"), *articles(root)]
     pack_text = "\n\n".join(f"# $PACK/{path.relative_to(root)}\n\n{path.read_text().strip()}" for path in constitution)
     role_text = (root / "protocol" / f"{role}.md").read_text().strip()
     references = [
         f'<reference file="$PACK/{name}">\n{(root / name).read_text().strip()}\n</reference>'
-        for name in REFERENCES
+        for name in (*REFERENCES, *(LEAD_REFERENCES if role in MAIN else ()))
         if (root / name).is_file()
     ]
     return "\n".join(
@@ -118,7 +139,7 @@ def render(role: str, root: Path, overrides: dict, skills: bool = False) -> str:
 def digest(root: Path) -> str:
     """One hash over every pack file an agent carries, so a pack update shows up as stale agents."""
     names = ["constitution.md", *(str(p.relative_to(root)) for p in articles(root))]
-    names += [f"protocol/{role}.md" for role in ROLES] + list(REFERENCES)
+    names += [f"protocol/{role}.md" for role in ROLES] + list(REFERENCES) + list(LEAD_REFERENCES)
     hashed = hashlib.sha256()
     for name in names:
         path = root / name
@@ -143,25 +164,30 @@ def stale_note(root: Path, agents: Path = PLUGIN_ROOT / "agents") -> str:
 
 def _preamble(role: str) -> str:
     lines = [f"You run under Claude Code as the plugin agent `swarmforge-design:{role}`.", MAPPING]
-    if role == "orchestrator":
+    if role == "planner-lead":
         lines.append(
-            "You have no Write or Edit tool: you write nothing in the project. Dispatch "
-            "`swarmforge-design:<role>` with the brief shape of your role file; a guard refuses any other "
-            "agent type. Each role's report is saved under $PACK/tmp/claude-reports/. Every role agent carries "
-            "the constitution, the articles, its own role file and both tool guides, and gets PROJECT.md at "
-            "start: keep the read order in the brief, but mark steps 1-4, 6 and 7 `(in your system prompt)` so "
-            "the role reads only the config and the task's own files. Step 5 names the config file that "
-            "resolved (CONFIG in your session start, usually `config/pack.local.json`), not the tracked legacy "
-            "`config/pack.json`."
+            "Dispatch only `swarmforge-design:coder|test-reviewer|refactorer|architect`; a guard refuses any other "
+            "agent type. Paste each worker's `sf brief` output whole as its prompt. The guard binds the worker to "
+            "that task and holds its writes to the task's write_scope + test_scope, so a wave of disjoint tasks "
+            'cannot collide. Ask the operator through `AskUserQuestion` (the one plan approval, "go", and the '
+            'close-out "clean"). `sf clean` and `sf board clean` ask the operator once more. Each worker\'s report '
+            "is saved under $PACK/tmp/claude-reports/. When the session start says which project this session works "
+            "on, a task that names no project is for that project: do not ask."
+        )
+    elif role == "consultant":
+        lines.append(
+            "You run in your own session, opened by the operator; you dispatch nobody and never call another "
+            "harness. You write the board (`PLAN.md`, `RESEARCH.md`, `tasks/*.json`, through `sf board`); a spec, "
+            "overlay or .feature edit asks the operator first, since you draft those only when asked. Finish by "
+            'telling the operator to say "The plan is ready, execute." in the planner-lead session.'
         )
     else:
         lines.append(
-            "Above you, verbatim: the constitution, its three articles, your role file, and below them "
-            "`tools/README.md` and `tools/design/README.md`. Your start context holds `PROJECT.md` and the resolved "
-            "config. When a brief's read order names any of these, they are read: do not open them again. Read "
-            "the config file itself only for a key the start context does not show (specs, subsystems, gates). "
-            "A guard hook refuses what your role may not write or run: treat a refusal as a blocked report, as "
-            "workflow.md › Failure says."
+            "Above you, verbatim: the constitution, its three articles, your role card, `tools/README.md` and "
+            "`tools/design/README.md`. Your start context holds `PROJECT.md`, the resolved config and your board "
+            "task. Do not open those files again. Run your brief's gates through `sf gate` (they leave receipts the "
+            "report check reads). A guard hook refuses what your role or your task may not write or run: treat a "
+            "refusal as a blocked report, as workflow.md › Honest Failure Handling says."
         )
     return "\n".join(lines)
 
@@ -204,7 +230,7 @@ def run(argv: list, environ: dict, stdout) -> int:
     where = Path(options.project or environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
     root = find_pack(where, environ)
     if root is None:
-        stdout.write(f"sync-agents: no design pack (constitution.md, protocol/orchestrator.md) at {where}\n")
+        stdout.write(f"sync-agents: {missing_note(where, environ)}\n")
         return 1
     overrides = dict(item.split("=", 1) for item in options.model if "=" in item)
     overrides["*"] = options.default

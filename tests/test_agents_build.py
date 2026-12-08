@@ -14,20 +14,24 @@ def test_an_agent_holds_the_constitution_its_articles_and_its_role(workspace):
     assert text.index("# Communication") < text.index("# Engineering") < text.index("The coder role.")
 
 
-def test_the_orchestrator_cannot_write_and_overrides_win(workspace):
+def test_the_leads_read_claude_md_get_web_tools_and_overrides_win(workspace):
     root = workspace / "swarm-forge-lite"
-    text = render("orchestrator", root, {"*": "haiku:max", "orchestrator": "sonnet:high"})
+    (root / "protocol/research.md").write_text("# Research\n\nTriangulate sources.")
+    text = render("planner-lead", root, {"*": "haiku:medium", "planner-lead": "sonnet:high"})
     head = text.split("---")[1]
-    assert "model: sonnet" in head and "effort: high" in head
-    assert "Write" not in head.split("tools:")[1] and "omitClaudeMd" not in head
-    assert len(build(root, {})) == 7
+    assert "model: sonnet" in head and "effort: high" in head and "omitClaudeMd" not in head
+    assert "Agent" in head and "WebSearch" in head and "Triangulate sources." in text
+    consultant = render("consultant", root, {"*": "haiku:medium"}).split("---")[1]
+    assert "Agent" not in consultant and "WebFetch" in consultant and "effort: medium" in consultant
+    assert "Triangulate" not in render("coder", root, {})
+    assert len(build(root, {})) == 6
 
 
 def test_run_writes_then_reports_up_to_date(workspace, tmp_path):
     out = tmp_path / "agents"
     stdout = io.StringIO()
     assert run(["--project", str(workspace), "--out", str(out)], {}, stdout) == 0
-    assert len(list(out.glob("*.md"))) == 7
+    assert len(list(out.glob("*.md"))) == 6
     assert run(["--project", str(workspace), "--out", str(out), "--check"], {}, io.StringIO()) == 0
     assert (
         run(["--project", str(workspace), "--out", str(out), "--check", "--default", "opus:high"], {}, io.StringIO())

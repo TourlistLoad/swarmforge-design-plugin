@@ -3,8 +3,9 @@
 A plugin may not set permission rules, environment variables, the status line or the subagent cache TTL.
 This command adds them to the workspace's `.claude/settings.local.json` (personal settings, which Claude Code
 keeps out of git) and lists that file in `.git/info/exclude` when the workspace is a git checkout. It sets
-`PACK` for every shell command (and `PROJECT` when the config has one project), so the commands of
-`tools/README.md` run exactly as written.
+`PACK` for every shell command, so the commands of `tools/README.md` run exactly as written. Run in a project's
+own folder (or with `--select <project>`), it also pins every session there to that project: `PACK_PROJECT`
+and `PROJECT`, so a task needs no project name. With one project, `PROJECT` is set anyway.
 `--undo` removes exactly what it adds.
 """
 
@@ -15,13 +16,13 @@ import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .pack import PLUGIN_ROOT, Pack, is_under
+from .pack import PLUGIN_ROOT, Pack, is_under, missing_note
 
 SETTINGS = Path(".claude") / "settings.local.json"
 EXCLUDE_MARK = "# swarmforge-design plugin (sfd setup): local files git must not see"
 EXCLUDE_LINES = (".claude/settings.local.json",)
 CACHE_TTL = "1h"
-ORCHESTRATOR = "swarmforge-design:orchestrator"
+ORCHESTRATOR = "swarmforge-design:planner-lead"
 DENY = ("Read(**/.env)", "Read(**/.env.*)")
 TEMPORARY_ROOT = "claude-plugin-session-"  # where Claude Code unpacks a `--plugin-dir <zip>` plugin
 
@@ -32,29 +33,74 @@ class Plan:
 
     allow: tuple = ()
     deny: tuple = ()
+    dirs: tuple = ()  # permissions.additionalDirectories: the pack, read and written from a project folder
     env: dict | None = None
     statusline: dict | None = None
     cache_ttl: str | None = None
     agent: str | None = None
 
 
-VERSION_CHECKS = tuple(f"Bash({tool} --version)" for tool in ("git", "ruff", "pytest", "coverage", "bb"))
-MODULES = ("pytest", "coverage", "dryer", "crapper")
+VERSION_CHECKS = tuple(f"Bash({tool} --version)" for tool in ("git", "ruff", "pytest", "coverage"))
+MODULES = ("pytest", "coverage")
+# `sf` commands that only read or write scratch (tools/README.md); the guard judges every other one.
+SF_READS = (
+    "doctor",
+    "gate",
+    "spec check",
+    "arch env",
+    "arch classes ls",
+    "arch classes show",
+    "arch classes deps",
+    "arch classes validate",
+    "arch classes diff",
+    "arch runtime",
+    "arch docs validate",
+    "arch render",
+    "arch metrics",
+    "arch audit",
+    "uml scan",
+    "uml validate",
+    "uml render",
+    "uml metrics",
+    "uml ls",
+    "uml show",
+    "board status",
+    "board next",
+    "board validate",
+    "board verify",
+    "brief",
+    "wb env",
+    "wb status",
+    "update check",
+    "update diff",
+    "update trial",
+    "update upstream",
+    "install inspect",
+    "native check",
+    "native audit",
+    "remote list",
+    "remote probe",
+    "selftest",
+)
 
 
-def full_plan(pack: Pack, plugin_root: Path = PLUGIN_ROOT) -> Plan:
+def full_plan(pack: Pack, plugin_root: Path = PLUGIN_ROOT, select: str | None = None) -> Plan:
+    """Everything setup adds. `select` pins every session here to one project (`PACK_PROJECT`)."""
     tools = [rule for prefix in _prefixes(pack) for rule in _tool_rules(prefix)]
     tools += [f"Bash(python3 -m {module} *)" for module in MODULES]
-    tools += [f"Bash(PYTHONPATH=* python3 -m {module} *)" for module in ("dryer", "crapper")]
     tools += ["Bash(ruff check *)", "Bash(ruff format --check *)", "Bash(codegraph explore *)", *VERSION_CHECKS]
     tools += [f"Bash({project.acceptance}*)" for project in pack.projects if project.acceptance]
-    tools += edit_rules(pack)
+    tools += edit_rules(pack) + [f"Read(/{pack.root}/**)"]
     env = {"PACK": str(pack.root)}
-    if len(pack.projects) == 1:  # with several projects `$PROJECT` depends on PACK_PROJECT: not exported
+    pinned = next((project for project in pack.projects if project.name == select), None)
+    if pinned is not None:
+        env.update({pack.selector: pinned.name, "PROJECT": str(pinned.project)})
+    elif len(pack.projects) == 1:  # with several projects `$PROJECT` depends on PACK_PROJECT: not exported
         env["PROJECT"] = str(pack.projects[0].project)
     command = f'python3 "{plugin_root / "scripts" / "sfd"}" statusline'
+    dirs = () if is_under(pack.root, pack.where) else (str(pack.root),)
     return Plan(
-        tuple(dict.fromkeys(tools)), DENY, env, {"type": "command", "command": command}, CACHE_TTL, ORCHESTRATOR
+        tuple(dict.fromkeys(tools)), DENY, dirs, env, {"type": "command", "command": command}, CACHE_TTL, ORCHESTRATOR
     )
 
 
@@ -68,24 +114,14 @@ def _prefixes(pack: Pack) -> list:
 
 
 def _tool_rules(prefix: str) -> list:
-    """The pack's read-only entry points (tools/README.md); the guard judges the rest."""
-    return [
-        f"Bash(python3 {prefix}tools/gate.py *)",
-        f"Bash(python3 {prefix}tools/doctor.py*)",
-        f"Bash(python3 {prefix}tools/design/arch.py *)",
-        f"Bash(python3 {prefix}tools/umlview *)",
-        f"Bash(python3 {prefix}tools/install.py inspect *)",
-        f"Bash(python3 {prefix}tools/update.py check*)",
-        f"Bash(python3 {prefix}tools/update.py trial*)",
-        f"Bash({prefix}tools/shared/gherkin-parser *)",
-        f"Bash(bb --config {prefix}tools/shared/aps/bb.edn *)",
-    ]
+    """The pack's read-only `sf` entry points (tools/README.md); the guard judges the rest."""
+    return [f"Bash(python3 {prefix}tools/sf.py {command}*)" for command in SF_READS]
 
 
 def edit_rules(pack: Pack) -> list:
-    """File edits in the roots the roles write; the guard still holds each role to its own."""
+    """File edits in the roots the roles write; the guard still holds each role (and each task) to its own."""
     specs = [docs / "specs" for docs in pack.every("docs")]
-    roots = [*specs, *pack.every("features"), *pack.every("sources"), *pack.every("tests"), *pack.every("artifacts")]
+    roots = [pack.boards, *specs, *pack.every("features"), *pack.every("sources"), *pack.every("tests"), pack.scratch]
     kept = []
     for root in dict.fromkeys(roots):
         if not any(is_under(root, other) for other in kept):
@@ -104,6 +140,7 @@ def chosen_plan(full: Plan, options) -> Plan:
         full,
         allow=() if options.no_permissions else full.allow,
         deny=() if options.no_permissions else full.deny,
+        dirs=() if options.no_permissions else full.dirs,
         env=None if options.no_env else full.env,
         statusline=None if options.no_statusline else full.statusline,
         cache_ttl=None if options.no_cache_ttl else full.cache_ttl,
@@ -114,7 +151,7 @@ def chosen_plan(full: Plan, options) -> Plan:
 def merged(settings: dict, plan: Plan) -> dict:
     """`settings` with the plan added; the operator's own values always win."""
     out = json.loads(json.dumps(settings))
-    for key, rules in (("allow", plan.allow), ("deny", plan.deny)):
+    for key, rules in (("allow", plan.allow), ("deny", plan.deny), ("additionalDirectories", plan.dirs)):
         if rules:
             current = out.setdefault("permissions", {}).setdefault(key, [])
             current.extend(rule for rule in rules if rule not in current)
@@ -134,7 +171,7 @@ def unmerged(settings: dict, plan: Plan) -> dict:
     """`settings` without anything the plan would add; other values stay."""
     out = json.loads(json.dumps(settings))
     permissions = out.get("permissions", {})
-    for key, rules in (("allow", plan.allow), ("deny", plan.deny)):
+    for key, rules in (("allow", plan.allow), ("deny", plan.deny), ("additionalDirectories", plan.dirs)):
         kept = [rule for rule in permissions.get(key, []) if rule not in rules]
         if kept:
             permissions[key] = kept
@@ -189,7 +226,30 @@ def parser() -> argparse.ArgumentParser:
     cli.add_argument(
         "--default-agent", action="store_true", help=f"also start every session in this workspace as {ORCHESTRATOR}"
     )
+    cli.add_argument(
+        "--select",
+        metavar="PROJECT",
+        help="pin every session in this folder to one project (PACK_PROJECT); default: the project this folder "
+        "is in, if any; `none` pins nothing",
+    )
     return cli
+
+
+def selection(pack: Pack, where: Path, options, current: dict) -> tuple:
+    """(the project name to pin, or None; a line for the report, or "")."""
+    if options.undo:
+        return (current.get("env") or {}).get(pack.selector), ""
+    if options.select == "none":
+        return None, ""
+    if options.select:
+        if options.select not in {project.name for project in pack.projects}:
+            known = ", ".join(project.name for project in pack.projects)
+            raise ValueError(f"--select {options.select}: not a project in {pack.config} (known: {known})")
+        return options.select, f"pin sessions here to project {options.select} ({pack.selector})"
+    found = pack.project_at(where)
+    if found is None:
+        return None, ""
+    return found.name, f"this folder is project {found.name}: pin sessions here to it ({pack.selector})"
 
 
 def run(argv: list, environ: dict, stdout) -> int:
@@ -197,18 +257,23 @@ def run(argv: list, environ: dict, stdout) -> int:
     where = Path(options.project or environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
     pack = Pack.load(where, environ)
     if pack is None:
-        return _refuse(stdout, f"no design pack at {where} (expected {where}/swarm-forge-lite)")
+        return _refuse(stdout, missing_note(where, environ))
     if not pack.projects:
         return _refuse(stdout, f"{pack.problem or 'the pack config names no project'}; run /swarmforge-design:install")
     settings_file = where / SETTINGS
     current = _read_settings(settings_file)
     if current is None:
         return _refuse(stdout, f"{settings_file} is not valid JSON; fix it first")
-    full = full_plan(pack)
+    try:
+        select, note = selection(pack, where, options, current)
+    except ValueError as error:
+        return _refuse(stdout, str(error))
+    full = full_plan(pack, select=select)
     result = unmerged(current, full) if options.undo else merged(current, chosen_plan(full, options))
     exclude = where / ".git" / "info" / "exclude"
     verb = "would " if options.dry_run else ""
-    lines = rule_changes(current, result, verb) + value_changes(current, result, full, verb)
+    lines = ([f"{verb}{note}"] if note else []) + rule_changes(current, result, verb)
+    lines += value_changes(current, result, full, verb)
     lines.append(exclude_change(exclude, verb, options.undo))
     lines += temporary_root_note(PLUGIN_ROOT, result)
     stdout.write("\n".join([f"setup: {settings_file}", *(f"  - {line}" for line in lines)]) + "\n")
@@ -222,7 +287,7 @@ def run(argv: list, environ: dict, stdout) -> int:
 
 def rule_changes(before: dict, after: dict, verb: str) -> list:
     lines = []
-    for key in ("allow", "deny"):
+    for key in ("allow", "deny", "additionalDirectories"):
         old = set(before.get("permissions", {}).get(key, []))
         new = set(after.get("permissions", {}).get(key, []))
         if new != old:

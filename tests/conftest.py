@@ -74,7 +74,7 @@ def make_workspace(base: Path, config: dict | None = None) -> Path:
     (pack / "tools/design/arch.py").write_text("")
     (pack / "tools/shared/gherkin-parser").write_text("")
     (pack / "tools/shared/aps/bb.edn").write_text("{}")
-    for tool in ("gate.py", "doctor.py", "install.py", "update.py", "migrate.py"):
+    for tool in ("sf.py", "gate.py", "doctor.py", "install.py", "update.py", "migrate.py", "board.py"):
         (pack / "tools" / tool).write_text("")
     (pack / "architecture/svc/runtime.json").write_text("{}")
     (pack / "PROJECT.md").write_text("# Project\n\nThe app runs on a laptop; svc on a Jetson.")
@@ -84,6 +84,25 @@ def make_workspace(base: Path, config: dict | None = None) -> Path:
     for folder in ("server", "checks/features", "notes/specs"):
         (base / "svc" / folder).mkdir(parents=True, exist_ok=True)
     return base
+
+
+def add_task(root: Path, goal: str, task: str, project: str = "app", write=(), test=(), status="in_progress"):
+    """A board task as `sf board add-task` + `claim --wb` would leave it."""
+    folder = root / "swarm-forge-lite/local/boards" / goal
+    (folder / "tasks").mkdir(parents=True, exist_ok=True)
+    (folder / "receipts").mkdir(exist_ok=True)
+    (folder / "board.json").write_text(json.dumps({"goal_id": goal, "status": "in_progress"}))
+    data = {
+        "id": task,
+        "title": f"{task} title",
+        "project": project,
+        "write_scope": list(write),
+        "test_scope": list(test),
+        "status": status,
+        "wb": f"{goal}-{task}",
+    }
+    (folder / "tasks" / f"{task}.json").write_text(json.dumps(data))
+    return data
 
 
 @pytest.fixture

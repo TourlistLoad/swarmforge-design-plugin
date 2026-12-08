@@ -19,9 +19,9 @@ import os
 import sys
 from datetime import datetime, timezone
 
-from . import agents_build, context, guard, report, setup, statusline
+from . import agents_build, context, dispatch, guard, report, setup, statusline
 from .pack import Pack
-from .roles import role_of
+from .roles import LEADS, role_of
 
 USAGE = (
     "usage: sfd {context|guard|report|statusline|subagentstatus} < hook-input.json | setup [...] | sync-agents [...]"
@@ -34,12 +34,17 @@ def run_guard(payload: dict, pack: Pack, environ: dict) -> dict | None:
 
 def run_report(payload: dict, pack: Pack, environ: dict) -> dict | None:
     role = role_of(payload.get("agent_type"))
-    if role is None or role == "orchestrator":
+    if role is None or role in LEADS:
         return None
+    agent_id = str(payload.get("agent_id") or "")
     message = report.Report(role, str(payload.get("last_assistant_message") or ""))
-    found = report.problems(message)
+    record = dispatch.assignment_of(pack, agent_id)
+    task = dispatch.task_of(pack, agent_id)
+    evidence = report.gather(task, pack, float(record["started"]), role) if task and record else None
+    found = report.problems(message, evidence)
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    report.save(message, found, pack.reports, stamp, str(payload.get("agent_id") or ""))
+    label = f"{task.goal}/{task.task}" if task else ""
+    report.save(message, found, pack.reports, stamp, agent_id, label)
     if found and not payload.get("stop_hook_active"):
         return {"decision": "block", "reason": report.block_reason(message, found)}
     return None
@@ -52,13 +57,16 @@ def run_context(payload: dict, pack: Pack, environ: dict) -> dict | None:
         text = context.session_context(pack, role is not None, str(payload.get("session_id") or ""))
         note = agents_build.stale_note(pack.root)
         return context.hook_output(event, f"{note}\n{text}" if note else text)
-    if event == "SubagentStart" and role is not None:
-        return context.hook_output(event, context.subagent_context(role, pack))
+    if event == "SubagentStart" and role is not None and role not in LEADS:
+        bound = dispatch.bind(pack, str(payload.get("agent_id") or ""), role)
+        task = dispatch.task_of(pack, str(payload.get("agent_id") or "")) if bound else None
+        return context.hook_output(event, context.subagent_context(role, pack, task))
     return None
 
 
 def run_statusline(payload: dict, pack: Pack, environ: dict) -> str:
-    return statusline.render(payload, statusline.load_progress(pack.reports))
+    current = context.session_project(pack)
+    return statusline.render(payload, statusline.load_progress(pack.reports), current.name if current else "")
 
 
 def run_subagentstatus(payload: dict, pack: Pack, environ: dict) -> str:

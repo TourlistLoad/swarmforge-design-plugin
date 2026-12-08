@@ -37,3 +37,34 @@ def test_a_report_that_says_nothing_blocked_it_is_done():
     report = Report("coder", "`pytest` exit 0. Nothing blocked me, and I need no decision.")
     assert report.outcome == "done"
     assert Report("coder", "exit 0. I was not blocked.").outcome == "done"
+
+
+def test_a_note_that_needs_a_decision_is_not_a_blocked_report():
+    report = Report("coder", "`pytest` exit 0. Things that did not match the documentation, or need a decision: x.")
+    assert report.outcome == "done"
+
+
+def test_a_bound_worker_needs_fresh_receipts(workspace):
+    import time
+
+    from conftest import add_task
+    from sfd import board
+    from sfd.pack import Pack
+    from sfd.report import gather
+
+    add_task(workspace, "g1", "T01", write=["src/app"])
+    pack = Pack.load(workspace, {})
+    task = board.load_task(pack, "g1", "T01")
+    started = time.time() - 1
+    coder = Report("coder", "Changed labels.py.")
+    assert "sf gate" in problems(coder, gather(task, pack, started, "coder"))[0]
+    task.receipts(pack).mkdir(parents=True)
+    (task.receipts(pack) / "unit.json").write_text('{"exit_code": 0}')
+    assert problems(coder, gather(task, pack, started, "coder")) == []
+    assert problems(coder, gather(task, pack, time.time() + 60, "coder"))  # older than the start: not fresh
+    reviewer = Report("test-reviewer", "Accepted.")
+    assert "board receipt g1 T01" in problems(reviewer, gather(task, pack, started, "test-reviewer"))[0]
+    task.reviewer_receipt(pack).write_text('{"verdict": "reject"}')
+    evidence = gather(task, pack, started, "test-reviewer")
+    assert evidence.verdict == "reject" and problems(reviewer, evidence) == []
+    assert problems(Report("coder", "Blocked: scope too small."), gather(task, pack, time.time() + 60, "coder")) == []

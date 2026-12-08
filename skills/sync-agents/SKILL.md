@@ -11,5 +11,5 @@ allowed-tools:
 Run exactly: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sfd" sync-agents $ARGUMENTS`
 
 Report the roles it rebuilt. If it wrote any, tell the operator to run `/reload-plugins`. The default model of
-every role is Haiku 5.5 at medium effort; `--model architect=opus:high` changes one role, `--default sonnet:high`
+every role is Haiku 5.5 at max effort; `--model architect=opus:high` changes one role, `--default sonnet:high`
 changes the rest.

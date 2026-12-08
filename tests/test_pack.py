@@ -62,3 +62,34 @@ def test_every_owner_and_rel(workspace, pack):
     assert pack.owner(workspace / "elsewhere") is None
     assert pack.rel(workspace / "app/src") == "app/src"
     assert make_workspace  # imported for other suites
+
+
+def test_a_project_s_own_swarmforge_json_layers_beneath_the_local_entry(workspace):
+    (workspace / "svc/.swarmforge.json").write_text(json.dumps({"design_root": "design2", "source_roots": ["x"]}))
+    (workspace / "app/.swarmforge.json").write_text(
+        json.dumps({"projects": {"app": {"class_root": "src", "docs_root": "ignored"}}})
+    )
+    pack = Pack.load(workspace, {})
+    app, svc = pack.projects
+    assert svc.design == workspace / "svc/design2" and svc.sources == (workspace / "svc/server",)
+    assert app.class_root == workspace / "app/src" and app.docs == workspace / "app/docs"
+
+
+def test_the_folder_decides_the_project_like_the_pack_does(workspace):
+    assert Pack.load(workspace / "svc/server", {}).selected.name == "svc"
+    assert Pack.load(workspace / "app/tests", {}).selected.name == "app"
+    assert Pack.load(workspace, {}).selected.name == "app"  # default_project
+    assert Pack.load(workspace / "svc", {"PACK_PROJECT": "app"}).selected.name == "app"
+    assert Pack.load(workspace, {"PACK_PROJECT": "nope"}).selected is None
+
+
+def test_an_old_pack_is_named_not_served(tmp_path, tmp_path_factory):
+    from sfd.pack import missing_note
+
+    old = tmp_path / "swarm-forge-lite"
+    (old / "protocol").mkdir(parents=True)
+    (old / "constitution.md").write_text("x")
+    (old / "protocol/orchestrator.md").write_text("x")
+    assert Pack.load(tmp_path, {}) is None
+    assert "0.1/0.2" in missing_note(tmp_path, {})
+    assert "no design pack" in missing_note(tmp_path_factory.mktemp("elsewhere"), {})

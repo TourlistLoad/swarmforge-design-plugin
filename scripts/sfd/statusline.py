@@ -17,8 +17,8 @@ def load_progress(reports: Path) -> dict | None:
         return None
 
 
-def render(session: dict, progress: dict | None) -> str:
-    """`⚒ <role> <outcome> │ <model> · ctx <n>%`."""
+def render(session: dict, progress: dict | None, project: str = "") -> str:
+    """`⚒ [<project>] <role> <outcome> │ <model> · ctx <n>%`."""
     if not progress:
         state = "design pack idle"
     else:
@@ -26,7 +26,8 @@ def render(session: dict, progress: dict | None) -> str:
         state += "" if progress.get("ok", True) else " ⚠ report"
     model = (session.get("model") or {}).get("display_name") or "model ?"
     used = (session.get("context_window") or {}).get("used_percentage")
-    return f"{ICON} {state} │ {model if used is None else f'{model} · ctx {round(used)}%'}"
+    where = f"[{project}] " if project else ""
+    return f"{ICON} {where}{state} │ {model if used is None else f'{model} · ctx {round(used)}%'}"
 
 
 def subagent_rows(payload: dict, now_ms: float | None = None) -> str:

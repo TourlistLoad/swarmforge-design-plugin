@@ -1,11 +1,12 @@
-"""SubagentStop: check that a role's report is a report, and keep it.
+"""SubagentStop: check that a worker's report is backed by evidence, and keep it.
 
-The pack has no answer template: "End with a short report in plain prose … No template and no header
-tokens" (communication.md › Reporting). What it does require is checkable: each command that proves the
-work, with the exit status it returned, unless the role says it is blocked; and the test-reviewer's
-verdict. A report that misses them is sent back once. Every report is saved under the artifacts root
-(`reports/<role>.md`, plus `progress.json` and `history.jsonl`) for the orchestrator's resume and the
-status line; the artifacts root is scratch, outside the project's git.
+The pack asks every role to report "changed files, exact commands with exit status, and next step", and the
+planner-lead accepts a gate "only when the report names the exact command and exit 0". On a board task the
+evidence is on disk: `sf gate` writes a JSON receipt per gate into the task's workbench, and the
+test-reviewer records its verdict with `sf board receipt`. So a worker bound to a task must leave at least
+one fresh gate receipt (the test-reviewer: its verdict receipt) unless it says it is blocked; a worker with
+no task must name its commands with their exit status. A report that misses it is sent back once. Every
+report is saved under `<PACK>/tmp/claude-reports/` for the planner-lead's resume and the status line.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from pathlib import Path
 EXIT = re.compile(
     r"\bexit(?:ed)?(?:\s+(?:status|code))?\s*(?:[:=]|with|of)?\s*\d+|=>\s*exit\b|\bexit\s+0\b", re.IGNORECASE
 )
-BLOCKED = re.compile(r"\bblocked\b|\bcannot proceed\b|\bneed(?:s)? (?:a|the) decision\b", re.IGNORECASE)
+BLOCKED = re.compile(r"\bblocked\b|\bcannot proceed\b", re.IGNORECASE)
 NOT_BLOCKED = re.compile(
     r"\b(?:nothing|not|never|no longer|un)\s*(?:is\s+|was\s+|has\s+been\s+)?blocked\b|\bno\s+blocker", re.IGNORECASE
 )
@@ -46,11 +47,45 @@ class Report:
         return "blocked" if self.blocked else "done"
 
 
-def problems(report: Report) -> list:
+@dataclass(frozen=True)
+class Evidence:
+    """What a bound worker left on disk since it started."""
+
+    goal: str
+    task: str
+    wb: str
+    gate_receipts: int = 0
+    verdict: str = ""  # the test-reviewer's recorded verdict, "" when none is fresh
+
+
+def gather(task, pack, started: float, role: str) -> Evidence:
+    """Fresh receipts (written after `started`) for a bound task."""
+    receipts = task.receipts(pack)
+    fresh = [path for path in receipts.glob("*.json") if _mtime(path) >= started] if receipts.is_dir() else []
+    verdict = ""
+    reviewer = task.reviewer_receipt(pack, role)
+    if role == "test-reviewer" and reviewer.is_file() and _mtime(reviewer) >= started:
+        try:
+            verdict = str(json.loads(reviewer.read_text(encoding="utf-8")).get("verdict") or "")
+        except (OSError, ValueError):
+            verdict = ""
+    return Evidence(task.goal, task.task, task.wb, len(fresh), verdict)
+
+
+def _mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def problems(report: Report, evidence: Evidence | None = None) -> list:
     """What the report misses, as fix instructions; empty when it is a report."""
     found = []
     if not report.text.strip():
         return ["the report is empty"]
+    if evidence is not None:
+        return [] if report.blocked else _evidence_problems(report.role, evidence)
     if not report.blocked and not EXIT.search(report.text):
         found.append(
             "name each command you ran with its exit status (`… exit 0`), or say in one sentence "
@@ -61,6 +96,27 @@ def problems(report: Report) -> list:
     return found
 
 
+def _evidence_problems(role: str, evidence: Evidence) -> list:
+    where = f'cd "$PACK" && PACK_PROJECT=<project> SWARM_WB={evidence.wb} python3 tools/sf.py'
+    if role == "test-reviewer":
+        if evidence.verdict:
+            return []
+        return [
+            (
+                f"record your verdict on the board: `{where} board receipt {evidence.goal} {evidence.task} "
+                'test-reviewer --verdict accept|reject --notes "<findings>"`, or say you are blocked and on what'
+            )
+        ]
+    if evidence.gate_receipts:
+        return []
+    return [
+        (
+            f"run your brief's gates through `sf gate` so they leave receipts (`{where} gate <names>`); no gate "
+            f"receipt was written in tmp/wb/{evidence.wb}/artifacts/receipts/ since you started"
+        )
+    ]
+
+
 def block_reason(report: Report, found: list) -> str:
     return (
         f"Report check for the {report.role}: {'; '.join(found)}. End with your Report section "
@@ -69,7 +125,7 @@ def block_reason(report: Report, found: list) -> str:
     )
 
 
-def save(report: Report, found: list, reports: Path, at: str, agent_id: str = "") -> Path:
+def save(report: Report, found: list, reports: Path, at: str, agent_id: str = "", task: str = "") -> Path:
     reports.mkdir(parents=True, exist_ok=True)
     message = reports / f"{report.role}.md"
     message.write_text(report.text.rstrip() + "\n")
@@ -80,6 +136,7 @@ def save(report: Report, found: list, reports: Path, at: str, agent_id: str = ""
         "problems": found,
         "at": at,
         "agent_id": agent_id,
+        "task": task,
         "message": str(message),
     }
     (reports / "progress.json").write_text(json.dumps(entry, indent=2) + "\n")

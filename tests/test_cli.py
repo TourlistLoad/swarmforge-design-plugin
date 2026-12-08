@@ -52,3 +52,8 @@ def test_statusline_and_subagent_rows(workspace):
     }
     row = call("subagentstatus", tasks, env)
     assert row["content"].startswith("coder · haiku max")
+
+
+def test_statusline_names_the_pinned_project(workspace):
+    env = {"CLAUDE_PROJECT_DIR": str(workspace), "PACK_PROJECT": "svc"}
+    assert call("statusline", {"model": {"display_name": "Haiku"}}, env).startswith("⚒ [svc] ")

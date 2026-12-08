@@ -1,17 +1,19 @@
 """PreToolUse guard: the pack's rules a tool call can break, enforced before the call runs.
 
-- A role writes only what protocol/README.md › Roles gives it (roles.py), for Edit/Write and shell writes.
-- Git: the operator owns commits (workflow.md › Commits). A role runs read-only git only. The orchestrator
-  "never commits, amends, stashes, or pushes". In the operator's own session, git that changes history or
-  branches asks first.
+- A role writes only what protocol/README.md › Roles gives it (roles.py), for Edit/Write and shell writes. A
+  worker on a board task writes only that task's `write_scope` + `test_scope`; the task is bound to the
+  subagent when it starts (dispatch.py), so parallel tasks of one wave cannot touch each other's files.
+- Git: the operator owns commits (workflow.md › Commits). A worker runs read-only git only. The leads
+  "never commit, amend, stash, or push". In the operator's own session, git that changes history asks first.
 - No session scans `$HOME` or the whole filesystem.
-- The orchestrator dispatches the pack's roles only, and every role dispatch runs in the foreground: the
-  chain is sequential ("roles run one at a time because they share the same files").
-- Mutation testing is refused: "not part of this pack. Do not run, install or imitate it."
-- The pack's lifecycle (`install.py apply`, `update.py apply`, `migrate.py`) is the operator's: a role is
-  refused, the orchestrator and the operator are asked. The overlay (`arch classes add|remove|annotate`)
-  and the policy (`umlview init|policy …`) are the designer's.
-- The designer may change its project's `specs` and `subsystems` in the live config, and nothing else there.
+- The planner-lead dispatches the four workers only (never another lead or a general agent), each in the
+  foreground; several dispatches in one message are one parallel wave.
+- Mutation testing is refused ("Cost outweighed signal").
+- The pack's lifecycle (`sf update pick|apply|rollback`, `sf install apply`, `migrate`) and cleanup
+  (`sf clean`, `sf board clean`) are the operator's: a worker is refused, a lead and the operator are asked.
+  Board edits are the leads'; workbenches, the overlay and the policy are the planner-lead's; a role records
+  only its own receipt. `sf remote exec --allow-protected` always asks.
+- The planner-lead may change the `projects` entries of the live config, nothing else there.
 - A shell line that only reads, or runs the pack's own commands, inside the workspace runs unasked.
 """
 
@@ -21,9 +23,9 @@ import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import packtools, readonly, shell
+from . import dispatch, packtools, readonly, shell
 from .pack import Pack, is_under
-from .roles import ROLES, Policy, config_change, policy_for, role_of
+from .roles import CODE_ROLES, LEADS, WORKERS, Policy, config_change, policy_for, role_of
 
 EDIT_TOOLS = frozenset({"Edit", "Write", "NotebookEdit", "MultiEdit"})
 READ_ONLY_GIT = frozenset(
@@ -51,9 +53,9 @@ OPERATOR_GIT = frozenset(
         "am",
     }
 )
-NEVER_ORCHESTRATOR_GIT = frozenset({"commit", "push", "stash", "reset", "rebase", "am"})
+NEVER_LEAD_GIT = frozenset({"commit", "push", "stash", "reset", "rebase", "am"})
 MUTATION = frozenset({"gherkin-mutator", "mutmut", "cosmic-ray", "mutatest"})
-ROLE_AGENTS = frozenset(f"swarmforge-design:{role}" for role in ROLES if role != "orchestrator")
+ROLE_AGENTS = frozenset(f"swarmforge-design:{role}" for role in WORKERS)
 
 
 @dataclass(frozen=True)
@@ -102,30 +104,38 @@ class Call:
 def judge(payload: dict, pack: Pack) -> Verdict:
     tool = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
-    call = Call(policy_for(role_of(payload.get("agent_type")), pack), pack, Path(payload.get("cwd") or pack.where))
+    role = role_of(payload.get("agent_type"))
+    task = dispatch.task_of(pack, str(payload.get("agent_id") or "")) if role in CODE_ROLES else None
+    call = Call(policy_for(role, pack, task), pack, Path(payload.get("cwd") or pack.where))
     if tool == "Bash":
         return judge_bash(str(tool_input.get("command", "")), call)
     if tool in EDIT_TOOLS:
         target = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
         return judge_write(target, call, lambda text: _edited(tool, tool_input, text))
     if tool == "Agent":
-        return judge_agent(tool_input, call)
+        verdict = judge_agent(tool_input, call)
+        if verdict.allowed and str(tool_input.get("subagent_type") or "") in ROLE_AGENTS:
+            target = role_of(str(tool_input["subagent_type"]))
+            dispatch.queue(pack, target, dispatch.assignment_in(str(tool_input.get("prompt") or ""), pack))
+        return verdict
     return ALLOW
 
 
 def judge_agent(tool_input: dict, call: Call) -> Verdict:
     target = str(tool_input.get("subagent_type") or "")
-    if call.policy is not None and call.policy.name == "orchestrator" and target not in ROLE_AGENTS:
+    if call.policy is not None and call.policy.name in LEADS and target not in ROLE_AGENTS:
         return deny(
-            f"The orchestrator dispatches the pack's roles only (swarmforge-design:<role>), not "
-            f"{target or 'a general agent'}."
+            f"The {call.policy.name} dispatches the four workers only (swarmforge-design:coder|test-reviewer|"
+            f"refactorer|architect), not {target or 'a general agent'}. The consultant is the operator's to open."
         )
+    if call.policy is not None and call.policy.name not in LEADS and target:
+        return deny("A worker dispatches nobody: report to the planner-lead instead.")
     if tool_input.get("isolation") == "worktree":
-        return ask("The pack has no worktrees (README › Deliberately Absent); confirm this isolated run.")
+        return ask("The pack has zero git worktrees (README › Deliberately Absent); confirm this isolated run.")
     if target in ROLE_AGENTS and tool_input.get("run_in_background") is not False:
         return Verdict(
             "allow",
-            "A role runs in the foreground: the chain is sequential.",
+            "A role runs in the foreground; several dispatches in one message are one parallel wave.",
             {**tool_input, "run_in_background": False},
         )
     return ALLOW
@@ -153,17 +163,13 @@ def judge_bash(command: str, call: Call) -> Verdict:
     return ALLOW
 
 
-CODE_ROLES = frozenset({"coder", "refactorer", "architect"})
-
-
 def _writes_ok(policy: Policy | None) -> frozenset:
-    """The writing pack commands a line may hold and still run unasked, once the guard has judged its targets:
-    the overlay and policy for the designer, the formatter for the roles that own source and tests."""
+    """The changing pack commands a line may hold and still run unasked, once the guard has judged them: the
+    kinds this role owns, plus the formatter for the roles that own code."""
     if policy is None:
-        return frozenset({*packtools.OWNER, "format"})
-    if policy.name == "designer":
-        return frozenset(packtools.OWNER)
-    return frozenset({"format"}) if policy.name in CODE_ROLES else frozenset()
+        return frozenset({*packtools.OWNERS, "format"})
+    owned = {kind for kind, owners in packtools.OWNERS.items() if policy.name in owners}
+    return frozenset(owned | ({"format"} if policy.name in CODE_ROLES else set()))
 
 
 class _LineState:
@@ -197,10 +203,16 @@ def judge_write(target: str, call: Call, edit=None) -> Verdict:
     if call.policy is None or not target:
         return ALLOW
     path = _absolute(target, call.cwd)
-    if call.policy.name == "designer" and path == call.pack.config and edit is not None:
+    if call.policy.name == "planner-lead" and path == call.pack.config and edit is not None:
         return _judge_config_edit(path, edit, call)
     why = call.policy.refusal(path, call.pack)
     if why is None:
+        asked = call.policy.needs_operator(path)
+        if asked:
+            return ask(
+                f"The {call.policy.name} writes {asked} only when the operator asked for it: confirm this edit of "
+                f"{call.pack.rel(path)}, or decline."
+            )
         return ALLOW
     return deny(
         f"The {call.policy.name} may not write {call.pack.rel(path)}: {why}. Stop and report it as "
@@ -212,12 +224,12 @@ def _judge_config_edit(path: Path, edit, call: Call) -> Verdict:
     try:
         before = path.read_text(encoding="utf-8")
     except OSError as error:
-        return deny(f"The designer may not create {path.name}: {error}. The operator installs the config.")
+        return deny(f"The planner-lead may not create {path.name}: {error}. The operator installs the config.")
     after = edit(before)
     why = "the edit does not apply to the current file" if after is None else config_change(before, after)
     if why is None:
         return ALLOW
-    return deny(f"The designer may not make this change to {call.pack.rel(path)}: {why}.")
+    return deny(f"The planner-lead may not make this change to {call.pack.rel(path)}: {why}.")
 
 
 def _edited(tool: str, tool_input: dict, text: str) -> str | None:
@@ -236,21 +248,21 @@ def _edited(tool: str, tool_input: dict, text: str) -> str | None:
 def _judge_tool(command: shell.SimpleCommand, call: Call) -> Verdict:
     kind = packtools.classify(command.program, command.args)
     policy = call.policy
-    if kind == "lifecycle":
-        if policy is not None and policy.name != "orchestrator":
-            return deny(
-                f"`{command.program} {' '.join(command.args)}` changes the harness or its wiring: the "
-                "operator's call. Report it; do not run it."
-            )
-        return ask(
-            f"`{command.program}` changes the installed harness (README › Update): run it only on the "
-            "operator's explicit yes."
-        )
-    if kind in packtools.OWNER and policy is not None and policy.name != packtools.OWNER[kind]:
+    shown = f"`{command.program} {' '.join(command.args[:3])}`"
+    if kind in packtools.OPERATOR_KINDS:
+        if policy is not None and policy.name in WORKERS:
+            return deny(f"{shown} is the operator's call ({kind}): report it to the planner-lead; do not run it.")
+        return ask(f"{shown} ({kind}) runs only on the operator's explicit yes; confirm it, or decline.")
+    if kind in packtools.OWNERS and policy is not None and policy.name not in packtools.OWNERS[kind]:
+        owners = " or ".join(packtools.OWNERS[kind])
         return deny(
-            f"The {kind} is the {packtools.OWNER[kind]}'s (protocol/README.md › Roles): the "
-            f"{policy.name} reports what it needs instead."
+            f"{shown} ({kind}) is the {owners}'s (protocol/README.md › Roles); the {policy.name} reports "
+            "what it needs instead."
         )
+    if kind == "receipt" and policy is not None and policy.name in WORKERS:
+        recorded = packtools.receipt_role(command.program, command.args)
+        if recorded and recorded != policy.name:
+            return deny(f"The {policy.name} records its own receipt only, not the {recorded}'s.")
     return ALLOW
 
 
@@ -285,7 +297,7 @@ def _clears_scratch(command: shell.SimpleCommand, target: str, call: Call) -> bo
     For Project-Side Runners: "delete a feature's stale IR, dry report and generated module")."""
     if os.path.basename(command.words[0]) not in ("rm", "unlink") or call.policy is None:
         return False
-    if call.policy.name == "orchestrator":
+    if call.policy.name not in WORKERS and call.policy.name != "planner-lead":
         return False
     path = _absolute(target, call.cwd)
     if path.name in readonly.CACHE_DIRS:  # a Python cache folder anywhere in the workspace
@@ -297,8 +309,8 @@ def _judge_git(subcommand: str, call: Call) -> Verdict:
     policy = call.policy
     if policy is not None and policy.read_only_git and subcommand not in READ_ONLY_GIT:
         return deny(f"A role runs read-only git only, not `git {subcommand}`: the operator owns git.")
-    if policy is not None and subcommand in NEVER_ORCHESTRATOR_GIT:
-        return deny(f"The orchestrator never runs `git {subcommand}`: the operator owns git history.")
+    if policy is not None and subcommand in NEVER_LEAD_GIT:
+        return deny(f"The {policy.name} never runs `git {subcommand}`: the operator owns git history.")
     if subcommand in OPERATOR_GIT:
         return ask(f"`git {subcommand}` is the operator's call (workflow.md › Commits); confirm it, or decline.")
     return ALLOW
